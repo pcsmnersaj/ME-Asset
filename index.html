@@ -1,8 +1,9 @@
-<!DOCTYPE html> 
+<!DOCTYPE html>
 <html lang="ms">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<link rel="icon" href="data:,">
 <title>Semakan Aset Jabatan M&amp;E</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -86,7 +87,6 @@ details.g[open]>summary::after{content:"\2212"}
 .opt:hover{background:var(--accent-soft)}
 .opt input{margin-top:3px;width:17px;height:17px;accent-color:var(--rail-check,var(--hi));flex:none}
 .opt .t{flex:1;min-width:0;overflow-wrap:anywhere}
-.opt .c{color:var(--muted);font-size:13.5px;margin-left:auto;padding-left:6px}
 
 .top{display:flex;gap:12px;align-items:flex-end;justify-content:space-between;flex-wrap:wrap;padding-bottom:12px;border-bottom:3px solid var(--ink)}
 .top h1{margin:0;font-family:"Barlow Condensed","Barlow",sans-serif;font-size:34px;font-weight:700;line-height:1.05}
@@ -162,7 +162,7 @@ dl.kv dd{margin:0;overflow-wrap:anywhere}
     <div class="top">
       <div>
         <h1>Semakan Aset Jabatan M&amp;E</h1>
-        <p class="src" id="src">Data asal terpotong — muat naik CSV/JSON aset atau daftar kod baharu.</p>
+        <p class="src" id="src">Menyambung ke Cloudflare D1...</p>
       </div>
       <div class="acts">
         <div class="pal" id="pal" role="group" aria-label="Tema warna"></div>
@@ -227,14 +227,18 @@ dl.kv dd{margin:0;overflow-wrap:anywhere}
 </div></dialog>
 
 <dialog id="dUpd"><div class="d-in">
-  <h2>Kemas kini data</h2>
+  <h2>Kemas kini data (Cloudflare D1)</h2>
   <p style="color:var(--muted)">Muat naik fail <b>.csv</b> atau <b>.json</b> (lajur disokong: <code>asset_no</code>, <code>status</code>, <code>description</code>, <code>long_description</code>, <code>cost_center</code>, <code>section</code>).</p>
   <div class="drop"><input type="file" id="file" accept=".csv,.json"></div>
   <div class="msg" id="updMsg" style="display:none"></div>
-  <div class="d-actions"><button class="ghost" id="resetData">Kosongkan data tersimpan</button><button class="primary" data-close>Tutup</button></div>
+  <div class="d-actions"><button class="ghost" id="resetData">Kosongkan data D1</button><button class="primary" data-close>Tutup</button></div>
 </div></dialog>
 
 <script>
+const API_BASE = "https://me-asset-api.pcsmne-rsaj.workers.dev";
+const PREF_KEY = "me_asset_pref_v1";
+const PAGE_SIZE = 30;
+
 const PALETTES = [
   {id:"",label:"Default",swatch:"#14324A"},
   {id:"cl",label:"Classic",swatch:"#0F6FA8"},
@@ -242,24 +246,21 @@ const PALETTES = [
   {id:"amber",label:"Amber",swatch:"#4A2C12"},
   {id:"sky",label:"Sky",swatch:"#0099FF"}
 ];
-const STORAGE_KEY = "https://me-asset-api.pcsmne-rsaj.workers.dev/";
 
-function loadState(){
-  try{
-    const raw = JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}");
-    return {
-      assets: Array.isArray(raw.assets) ? raw.assets : [],
-      customCodes: Array.isArray(raw.customCodes) ? raw.customCodes : [],
-      pal: raw.pal || "",
-      theme: raw.theme || ""
-    };
-  }catch{
-    return {assets:[],customCodes:[],pal:"",theme:""};
-  }
+function loadPref(){
+  try{ return JSON.parse(localStorage.getItem(PREF_KEY) || "{}"); }
+  catch{ return {}; }
 }
-const state = loadState();
+const pref = loadPref();
+const state = {
+  assets: [],
+  pal: pref.pal || "",
+  theme: pref.theme || ""
+};
+let serverMeta = { totalCount: 0, filteredCount: 0, sections: [], statuses: [] };
+let dbCodes = [];
+let dbPM = [];
 let filterSec = "", filterStatus = "", searchQ = "", page = 1;
-const PAGE_SIZE = 30;
 
 const toast = (m)=>{
   const el = document.getElementById("toast");
@@ -267,9 +268,7 @@ const toast = (m)=>{
   clearTimeout(toast._t);
   toast._t = setTimeout(()=>el.classList.remove("on"), 2600);
 };
-const saveState = ()=>localStorage.setItem(STORAGE_KEY, JSON.stringify({
-  assets: state.assets, customCodes: state.customCodes, pal: state.pal, theme: state.theme
-}));
+const savePref = ()=>localStorage.setItem(PREF_KEY, JSON.stringify({ pal: state.pal, theme: state.theme }));
 
 function applyTheme(){
   const root = document.documentElement;
@@ -283,23 +282,13 @@ function renderPalettes(){
   wrap.innerHTML = PALETTES.map(p=>`<button class="sw" data-id="${p.id}" title="${p.label}" aria-label="${p.label}" style="background:${p.swatch}"></button>`).join("");
   wrap.addEventListener("click", e=>{
     const b = e.target.closest(".sw"); if(!b) return;
-    state.pal = b.dataset.id; saveState(); applyTheme();
-  });
-}
-
-function filteredAssets(){
-  const q = searchQ.trim().toLowerCase();
-  return state.assets.filter(a=>{
-    if(filterSec && (a.section||"") !== filterSec) return false;
-    if(filterStatus && (a.status||"") !== filterStatus) return false;
-    if(!q) return true;
-    return [a.asset_no,a.description,a.long_description,a.cost_center,a.section].some(v=>String(v||"").toLowerCase().includes(q));
+    state.pal = b.dataset.id; savePref(); applyTheme();
   });
 }
 
 function renderFilters(){
-  const secs = [...new Set(state.assets.map(a=>a.section).filter(Boolean))].sort();
-  const stats = [...new Set(state.assets.map(a=>a.status).filter(Boolean))].sort();
+  const secs = serverMeta.sections || [];
+  const stats = serverMeta.statuses || [];
   document.getElementById("groups").innerHTML = `
     <details class="g" open><summary>Section <span class="badge">${secs.length}</span></summary><div class="g-body"><div class="opts">
       ${secs.map(s=>`<label class="opt"><input type="radio" name="fsec" value="${s}" ${filterSec===s?"checked":""}><span class="t">${s}</span></label>`).join("") || '<div class="opt"><span class="t">Tiada data</span></div>'}
@@ -309,71 +298,106 @@ function renderFilters(){
     </div></div></details>`;
 }
 
-function render(){
-  const list = filteredAssets();
-  const total = state.assets.length;
-  const pages = Math.max(1, Math.ceil(list.length / PAGE_SIZE));
+function renderServer(){
+  const filtered = Number(serverMeta.filteredCount || 0);
+  const total = Number(serverMeta.totalCount || 0);
+  const pages = Math.max(1, Math.ceil(filtered / PAGE_SIZE));
   page = Math.min(page, pages);
-  const slice = list.slice((page-1)*PAGE_SIZE, page*PAGE_SIZE);
 
-  document.getElementById("mCount").textContent = list.length;
-  document.getElementById("barCount").textContent = list.length;
-  document.getElementById("mOf").textContent = total ? `daripada ${total} aset` : "0 aset dimuatkan";
-  document.getElementById("meter").style.width = total ? `${(list.length/total)*100}%` : "0";
+  document.getElementById("src").textContent = `Sumber: Cloudflare D1 (${total} rekod)`;
+  document.getElementById("mCount").textContent = filtered;
+  document.getElementById("barCount").textContent = filtered;
+  document.getElementById("mOf").textContent = total ? `daripada ${total} aset` : "0 aset dalam D1";
+  document.getElementById("meter").style.width = total ? `${(filtered/total)*100}%` : "0";
 
   const chips = [];
   if(filterSec) chips.push(`<button class="chip" data-clear="sec">Section: ${filterSec} <u>×</u></button>`);
   if(filterStatus) chips.push(`<button class="chip" data-clear="stat">Status: ${filterStatus} <u>×</u></button>`);
   document.getElementById("chips").innerHTML = chips.join("");
 
-  document.getElementById("rows").innerHTML = slice.map((a,i)=>`
-    <button class="row" data-idx="${(page-1)*PAGE_SIZE+i}">
+  document.getElementById("rows").innerHTML = state.assets.map((a,i)=>`
+    <button class="row" data-idx="${i}">
       <div class="a">${a.asset_no||"-"}</div>
       <div>${a.status||"-"}</div>
       <div>${a.description||"-"}</div>
       <div class="ld">${a.long_description||""}</div>
-    </button>`).join("") || `<div class="row"><div class="ld" style="grid-column:1/-1">Tiada rekod aset. Gunakan <b>Kemas kini data</b> untuk memuat naik fail CSV/JSON.</div></div>`;
+    </button>`).join("") || `<div class="row"><div class="ld" style="grid-column:1/-1">Tiada rekod aset dalam D1. Klik <b>Kemas kini data</b> untuk import CSV/JSON.</div></div>`;
 
   document.getElementById("pg").textContent = `Halaman ${page} / ${pages}`;
   document.getElementById("prev").disabled = page <= 1;
   document.getElementById("next").disabled = page >= pages;
 }
 
+async function fetchAssets(){
+  const params = new URLSearchParams({
+    q: searchQ.trim(),
+    section: filterSec,
+    status: filterStatus,
+    page: String(page),
+    limit: String(PAGE_SIZE)
+  });
+  try{
+    const res = await fetch(`${API_BASE}/api/assets?${params}`);
+    const data = await res.json();
+    if(!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    state.assets = data.items || [];
+    serverMeta = data;
+    renderFilters();
+    renderServer();
+  }catch(err){
+    document.getElementById("src").textContent = `Ralat D1: ${err.message}`;
+    toast("Gagal memuatkan aset dari D1.");
+  }
+}
+
+async function fetchCodes(){
+  try{
+    const res = await fetch(`${API_BASE}/api/codes`);
+    const data = await res.json();
+    if(res.ok) dbCodes = data.items || [];
+  }catch{}
+}
+
+async function fetchPM(){
+  try{
+    const res = await fetch(`${API_BASE}/api/pm`);
+    const data = await res.json();
+    if(res.ok){
+      dbPM = data.items || [];
+      document.getElementById("pmN").textContent = dbPM.length;
+    }
+  }catch{}
+}
+
 function renderPM(){
-  const pm = Array.isArray(window.__PM) ? window.__PM : [];
   const q = document.getElementById("pmQ").value.trim().toLowerCase();
-  const rows = pm.filter(r=>!q || r.some(c=>String(c).toLowerCase().includes(q)));
-  document.getElementById("pmN").textContent = pm.length;
+  const rows = dbPM.filter(r=>!q || [r.pm_group,r.description,r.cost_center,r.type,r.section].some(c=>String(c||"").toLowerCase().includes(q)));
   document.getElementById("pmBody").innerHTML = rows.slice(0,250).map(r=>`
     <div class="pmr">
-      <div><b>${r[0]}</b><small>${r[1]||""}</small></div>
-      <div>CC: <b>${r[2]||"-"}</b> <small>${r[3]||""}</small></div>
-      <div style="text-align:right">${r[4]||""}</div>
-    </div>`).join("");
+      <div><b>${r.pm_group}</b><small>${r.description||""}</small></div>
+      <div>CC: <b>${r.cost_center||"-"}</b> <small>${r.type||""}</small></div>
+      <div style="text-align:right">${r.section||""}</div>
+    </div>`).join("") || `<div class="pmr"><div style="grid-column:1/-1">Tiada data PM Grouping dalam D1.</div></div>`;
 }
 
 function renderGrp(){
-  const base = Array.isArray(window.__GRP) ? window.__GRP : [];
   const q = document.getElementById("grpQ").value.trim().toUpperCase();
-  const all = [
-    ...state.customCodes.map(c=>[c.code, c.desc, 0, c.date || "Baharu"]),
-    ...base.map(b=>[b[0], b[1], b[2], "Asal"])
-  ].filter(r=>!q || r[0].toUpperCase().includes(q) || r[1].toUpperCase().includes(q));
+  const all = dbCodes.filter(r=>!q || r.code.toUpperCase().includes(q) || r.description.toUpperCase().includes(q));
 
   const msg = document.getElementById("grpMsg");
   if(q && (q.length===2 || q.length===3)){
-    const hit = all.find(r=>r[0].toUpperCase()===q);
+    const hit = dbCodes.find(r=>r.code.toUpperCase()===q);
     msg.style.display = "block";
-    msg.textContent = hit ? `Kod ${q} sudah wujud: ${hit[1]} (${hit[3]})` : `Kod ${q} masih kosong / tersedia.`;
+    msg.textContent = hit ? `Kod ${q} sudah wujud: ${hit.description} (${hit.source||"D1"})` : `Kod ${q} masih kosong / tersedia.`;
   }else{
     msg.style.display = "none";
   }
 
   document.getElementById("grpBody").innerHTML = all.slice(0,200).map(r=>`
     <div class="gnew">
-      <div><b>${r[0]}</b></div>
-      <div class="nm">${r[1]}<small>${r[3]} ${r[2]?"· Disabled":""}</small></div>
-    </div>`).join("");
+      <div><b>${r.code}</b></div>
+      <div class="nm">${r.description}<small>${r.created_date||""} · ${r.source||"D1"} ${r.disabled?"· Disabled":""}</small></div>
+    </div>`).join("") || `<div class="gnew"><div>Tiada kod berdaftar.</div></div>`;
 }
 
 function downloadCSV(filename, headers, rows){
@@ -405,50 +429,61 @@ function parseCSV(text){
 
 // Events
 document.getElementById("groups").addEventListener("change", e=>{
-  if(e.target.name==="fsec"){filterSec = e.target.value; page=1; render();}
-  if(e.target.name==="fstat"){filterStatus = e.target.value; page=1; render();}
+  if(e.target.name==="fsec"){filterSec = e.target.value; page=1; fetchAssets();}
+  if(e.target.name==="fstat"){filterStatus = e.target.value; page=1; fetchAssets();}
 });
-document.getElementById("clearAll").addEventListener("click", ()=>{filterSec="";filterStatus="";searchQ="";document.getElementById("q").value="";page=1;render();});
+document.getElementById("clearAll").addEventListener("click", ()=>{filterSec="";filterStatus="";searchQ="";document.getElementById("q").value="";page=1;fetchAssets();});
 document.getElementById("chips").addEventListener("click", e=>{
   const b = e.target.closest("[data-clear]"); if(!b) return;
   if(b.dataset.clear==="sec") filterSec="";
   if(b.dataset.clear==="stat") filterStatus="";
-  page=1; render();
+  page=1; fetchAssets();
 });
-document.getElementById("q").addEventListener("input", e=>{searchQ=e.target.value;page=1;render();});
-document.getElementById("prev").addEventListener("click", ()=>{page--;render();});
-document.getElementById("next").addEventListener("click", ()=>{page++;render();});
+
+let qTimer;
+document.getElementById("q").addEventListener("input", e=>{
+  searchQ = e.target.value; page = 1;
+  clearTimeout(qTimer);
+  qTimer = setTimeout(fetchAssets, 220);
+});
+document.getElementById("prev").addEventListener("click", ()=>{page--;fetchAssets();});
+document.getElementById("next").addEventListener("click", ()=>{page++;fetchAssets();});
 
 document.getElementById("rows").addEventListener("click", e=>{
   const r = e.target.closest("button.row"); if(!r) return;
-  const a = filteredAssets()[Number(r.dataset.idx)]; if(!a) return;
+  const a = state.assets[Number(r.dataset.idx)]; if(!a) return;
   document.getElementById("dTitle").textContent = a.asset_no || "Butiran Aset";
   document.getElementById("dBody").innerHTML = Object.entries(a).map(([k,v])=>`<dt>${k}</dt><dd>${v||"-"}</dd>`).join("");
   document.getElementById("dDetail").showModal();
 });
 
-document.getElementById("pmBtn").addEventListener("click", ()=>{renderPM();document.getElementById("dPM").showModal();});
+document.getElementById("pmBtn").addEventListener("click", async ()=>{await fetchPM();renderPM();document.getElementById("dPM").showModal();});
 document.getElementById("pmQ").addEventListener("input", renderPM);
-document.getElementById("expPM").addEventListener("click", ()=>downloadCSV("pm_grouping.csv",["PM Group","Description","Cost Center","Type","Section"],window.__PM||[]));
+document.getElementById("expPM").addEventListener("click", ()=>downloadCSV("pm_grouping.csv",["PM Group","Description","Cost Center","Type","Section"],dbPM.map(r=>[r.pm_group,r.description,r.cost_center,r.type,r.section])));
 
-document.getElementById("grpBtn").addEventListener("click", ()=>{renderGrp();document.getElementById("dGrp").showModal();});
+document.getElementById("grpBtn").addEventListener("click", async ()=>{await fetchCodes();renderGrp();document.getElementById("dGrp").showModal();});
 document.getElementById("grpQ").addEventListener("input", renderGrp);
 document.getElementById("regToggle").addEventListener("click", ()=>{
   const f = document.getElementById("regForm");
   f.style.display = f.style.display==="none" ? "block" : "none";
 });
-document.getElementById("regForm").addEventListener("submit", e=>{
+document.getElementById("regForm").addEventListener("submit", async e=>{
   e.preventDefault();
   const code = document.getElementById("regCode").value.trim().toUpperCase();
   const desc = document.getElementById("regDesc").value.trim();
   const date = document.getElementById("regDate").value || new Date().toISOString().slice(0,10);
   if(!/^[A-Z]{2,3}$/.test(code)) return toast("Kod mesti 2 atau 3 huruf.");
-  state.customCodes.unshift({code,desc,date});
-  saveState(); renderGrp(); e.target.reset(); toast(`Kod ${code} disimpan.`);
+  const res = await fetch(`${API_BASE}/api/codes`,{
+    method:"POST",
+    headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({code,description:desc,date})
+  });
+  const data = await res.json().catch(()=>({}));
+  if(!res.ok) return toast(data.error || "Gagal menyimpan kod.");
+  await fetchCodes(); renderGrp(); e.target.reset(); toast(`Kod ${code} disimpan ke D1.`);
 });
 document.getElementById("grpExp").addEventListener("click", ()=>{
-  const rows = [...state.customCodes.map(c=>[c.code,c.desc,c.date]), ...(window.__GRP||[]).map(g=>[g[0],g[1],g[2]])];
-  downloadCSV("asset_group_codes.csv",["Code","Description","Flag/Date"],rows);
+  downloadCSV("asset_group_codes.csv",["Code","Description","Date","Source"],dbCodes.map(c=>[c.code,c.description,c.created_date,c.source]));
 });
 
 document.getElementById("updBtn").addEventListener("click", ()=>document.getElementById("dUpd").showModal());
@@ -462,24 +497,44 @@ document.getElementById("file").addEventListener("change", async e=>{
   }else{
     items = parseCSV(txt);
   }
-  state.assets = items; saveState(); renderFilters(); render();
   const m = document.getElementById("updMsg");
-  m.style.display="block"; m.textContent=`Dimuat naik: ${items.length} rekod aset.`;
-  toast(`Dimuat naik ${items.length} aset.`);
+  m.style.display="block"; m.textContent=`Memuat naik ${items.length} rekod ke D1...`;
+
+  const chunkSize = 200;
+  let saved = 0;
+  for(let i=0;i<items.length;i+=chunkSize){
+    const chunk = items.slice(i,i+chunkSize);
+    const res = await fetch(`${API_BASE}/api/assets/import`,{
+      method:"POST",
+      headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({items:chunk})
+    });
+    const data = await res.json().catch(()=>({}));
+    if(!res.ok){
+      m.textContent = `Ralat: ${data.error || res.status}`;
+      return toast("Import D1 gagal.");
+    }
+    saved += Number(data.count || chunk.length);
+    m.textContent = `Dimuat naik ${Math.min(i+chunkSize,items.length)} / ${items.length}...`;
+  }
+  m.textContent = `Selesai: ${saved} rekod aset disimpan ke D1.`;
+  toast(`Dimuat naik ${saved} aset ke D1.`);
+  await fetchAssets();
 });
-document.getElementById("resetData").addEventListener("click", ()=>{
-  localStorage.removeItem(STORAGE_KEY);
-  state.assets = []; state.customCodes = [];
-  renderFilters(); render(); renderGrp();
-  toast("Data tersimpan dikosongkan.");
+
+document.getElementById("resetData").addEventListener("click", async ()=>{
+  if(!confirm("Padam semua rekod aset dalam D1?")) return;
+  const res = await fetch(`${API_BASE}/api/assets`,{method:"DELETE"});
+  if(!res.ok) return toast("Gagal mengosongkan D1.");
+  await fetchAssets();
+  toast("Semua rekod aset D1 dikosongkan.");
 });
 
 document.getElementById("expMain").addEventListener("click", ()=>{
-  const rows = filteredAssets().map(a=>[a.asset_no,a.status,a.description,a.long_description,a.cost_center,a.section]);
+  const rows = state.assets.map(a=>[a.asset_no,a.status,a.description,a.long_description,a.cost_center,a.section]);
   downloadCSV("senarai_aset_me.csv",["Asset No","Status","Description","Long Description","Cost Center","Section"],rows);
 });
 
-// Mobile drawer + dialog close
 const filtersEl = document.getElementById("filters");
 const ovEl = document.getElementById("ov");
 const setDrawer = open=>{filtersEl.classList.toggle("open",open);ovEl.classList.toggle("open",open);};
@@ -492,9 +547,9 @@ document.addEventListener("click", e=>{
 
 renderPalettes();
 applyTheme();
-renderFilters();
-render();
-document.getElementById("pmN").textContent = (window.__PM || []).length;
+fetchAssets();
+fetchCodes();
+fetchPM();
 </script>
 </body>
 </html>
